@@ -274,22 +274,18 @@ export default function HistoryPage() {
           continue;
         }
         // "剩" = end-of-period balance, so each week's number chains to next.
-        // Warning is based on the LIVE balance — even if 期末 looked fine,
-        // we still want to flag that the person currently owes / runs low
-        // (e.g. period was last week, but they've ordered into the red since).
-        // Skip the 剩/warning for cash-only members so their $0 doesn't look
-        // like "they're broke" — they just don't use stored-value.
+        // Skip the 剩 for cash-only members so their $0 doesn't look like
+        // they're broke — they just don't use stored-value at all. No
+        // low-balance warning here: the home-page banner already flags
+        // those to the bookkeeper, and tagging diners in a public share
+        // would feel like a callout.
         const isBalanceUser = activeBalanceUsers.has(user);
         if (!isBalanceUser) {
           lines.push(`  ${user}: 扣 $${total.toLocaleString()}`);
           continue;
         }
         const endBal = endOfPeriodBalance(user);
-        const liveBal = member.balance;
-        const warn = liveBal < 0 ? ' ⚠️ 目前已欠款'
-                  : liveBal < 200 ? ' ⚠️ 目前偏低'
-                  : '';
-        lines.push(`  ${user}: 扣 $${total.toLocaleString()},剩 $${endBal.toLocaleString()}${warn}`);
+        lines.push(`  ${user}: 扣 $${total.toLocaleString()},剩 $${endBal.toLocaleString()}`);
       }
     }
 
@@ -317,42 +313,19 @@ export default function HistoryPage() {
         // 期初 cleanly. Optionally prepend 儲值 if there were standalone
         // top-ups this period, and 扣款 if the period contained any
         // balance-paid orders.
+        // Format C: minimal 3-line "本期帳" block, end-of-period balance
+        // only. Low-balance ⚠️ omitted on purpose — the home-page banner
+        // already nudges the bookkeeper privately, and tagging diners
+        // here would feel like a public callout.
         const endBal = endOfPeriodBalance(selectedMember);
         const periodDep = standalonePeriodDeposits(selectedMember);
         const periodDed = byMethod.balance;
-        const liveBal = member.balance;
-        const isBalanceUser = activeBalanceUsers.has(selectedMember);
-        // Suppress low/critical warnings for cash-only members — their $0
-        // balance just means they don't use the feature, not that they need
-        // to top up.
-        const isCritical = isBalanceUser && liveBal < 0;
-        const isLow = isBalanceUser && liveBal >= 0 && liveBal < 200;
 
         lines.push('');
         lines.push(`💳 ${selectedMember} ${rangeLabel} 帳`);
         if (periodDep > 0) lines.push(`   儲值 +$${periodDep.toLocaleString()}`);
         if (periodDed > 0) lines.push(`   扣款 -$${periodDed.toLocaleString()}`);
-
-        // If activity after the period (e.g. ordering this week while
-        // sharing last week's detail) changed the balance, show 期末 as
-        // the clean reference and add a separate ⚠️ line for the live
-        // balance. When 期末 == 即時, fold the warning inline so we don't
-        // duplicate the number.
-        if (liveBal !== endBal) {
-          lines.push(`   剩 $${endBal.toLocaleString()}`);
-          if (isCritical) {
-            lines.push('');
-            lines.push(`⚠️ 目前已欠款 $${Math.abs(liveBal).toLocaleString()},該補儲值了`);
-          } else if (isLow) {
-            lines.push('');
-            lines.push(`⚠️ 目前餘額 $${liveBal.toLocaleString()} 偏低,該儲值了`);
-          }
-        } else {
-          const inlineWarn = isCritical ? ' ⚠️ 已欠款'
-                          : isLow ? ' ⚠️ 偏低'
-                          : '';
-          lines.push(`   剩 $${endBal.toLocaleString()}${inlineWarn}`);
-        }
+        lines.push(`   剩 $${endBal.toLocaleString()}`);
       }
     }
     return lines.join('\n');
