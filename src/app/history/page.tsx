@@ -190,6 +190,50 @@ export default function HistoryPage() {
     const rangeLabel = dateFrom === dateTo
       ? formatDate(dateFrom)
       : `${formatDate(dateFrom)} ~ ${formatDate(dateTo)}`;
+
+    // Helpers for the per-member period summary at the bottom. We compute the
+    // balance AS OF the end of the period (not the current live balance) so
+    // sharing "6/8~6/12 明細" on 6/15 doesn't surface a number that already
+    // reflects 6/15's orders or refunds. End-of-period balance also chains
+    // cleanly across weeks: last week's 期末 = this week's 期初.
+    const allTxsFull = getTransactions();
+    const startIso = new Date(dateFrom + 'T00:00:00.000').toISOString();
+    const endIso = new Date(dateTo + 'T23:59:59.999').toISOString();
+
+    // Members who've ever interacted with stored-value — same gate as the
+    // home-page banner. Stops cash-only diners from getting flagged ⚠️ on
+    // their $0 balance when they don't even use the feature.
+    const activeBalanceUsers = new Set<string>();
+    for (const t of allTxsFull) {
+      if (t.type === 'deposit' || t.type === 'deduct') activeBalanceUsers.add(t.user);
+    }
+
+    function endOfPeriodBalance(user: string): number {
+      let bal = 0;
+      for (const t of allTxsFull) {
+        if (t.user !== user) continue;
+        if (t.createdAt > endIso) continue;
+        if (t.type === 'deposit') bal += t.amount;
+        else if (t.type === 'deduct') bal -= t.amount;
+      }
+      return bal;
+    }
+
+    function standalonePeriodDeposits(user: string): number {
+      // Only manual top-ups in the period (matches what the user sees in the
+      // 儲值金加減 section above). Order-linked refunds are excluded so we
+      // don't double-count them — they're already reflected in 期末餘額.
+      let dep = 0;
+      for (const t of allTxsFull) {
+        if (t.user !== user) continue;
+        if (t.orderId) continue;
+        if (t.type !== 'deposit') continue;
+        if (t.createdAt < startIso || t.createdAt > endIso) continue;
+        dep += t.amount;
+      }
+      return dep;
+    }
+
     const lines: string[] = [];
     lines.push(`🍱 ${memberLabel} ${rangeLabel} 明細`);
     lines.push('━'.repeat(24));
@@ -224,9 +268,28 @@ export default function HistoryPage() {
       lines.push('');
       lines.push('按成員：');
       for (const [user, total] of Object.entries(userTotals).sort((a, b) => b[1] - a[1])) {
-        const bal = members.find(m => m.name === user)?.balance;
-        const balPart = typeof bal === 'number' ? `  (餘 $${bal.toLocaleString()})` : '';
-        lines.push(`  ${user}: $${total.toLocaleString()}${balPart}`);
+        const member = members.find(m => m.name === user);
+        if (!member) {
+          lines.push(`  ${user}: $${total.toLocaleString()}`);
+          continue;
+        }
+        // "剩" = end-of-period balance, so each week's number chains to next.
+        // Warning is based on the LIVE balance — even if 期末 looked fine,
+        // we still want to flag that the person currently owes / runs low
+        // (e.g. period was last week, but they've ordered into the red since).
+        // Skip the 剩/warning for cash-only members so their $0 doesn't look
+        // like "they're broke" — they just don't use stored-value.
+        const isBalanceUser = activeBalanceUsers.has(user);
+        if (!isBalanceUser) {
+          lines.push(`  ${user}: 扣 $${total.toLocaleString()}`);
+          continue;
+        }
+        const endBal = endOfPeriodBalance(user);
+        const liveBal = member.balance;
+        const warn = liveBal < 0 ? ' ⚠️ 目前已欠款'
+                  : liveBal < 200 ? ' ⚠️ 目前偏低'
+                  : '';
+        lines.push(`  ${user}: 扣 $${total.toLocaleString()},剩 $${endBal.toLocaleString()}${warn}`);
       }
     }
 
@@ -247,10 +310,49 @@ export default function HistoryPage() {
     }
 
     if (selectedMember !== 'all') {
-      const bal = members.find(m => m.name === selectedMember)?.balance;
-      if (typeof bal === 'number') {
+      const member = members.find(m => m.name === selectedMember);
+      if (member) {
+        // Format C: 3-line "本期帳" block. The bottom 剩 = end-of-period
+        // balance, so the diner's "上週剩 $X" carries forward to this week's
+        // 期初 cleanly. Optionally prepend 儲值 if there were standalone
+        // top-ups this period, and 扣款 if the period contained any
+        // balance-paid orders.
+        const endBal = endOfPeriodBalance(selectedMember);
+        const periodDep = standalonePeriodDeposits(selectedMember);
+        const periodDed = byMethod.balance;
+        const liveBal = member.balance;
+        const isBalanceUser = activeBalanceUsers.has(selectedMember);
+        // Suppress low/critical warnings for cash-only members — their $0
+        // balance just means they don't use the feature, not that they need
+        // to top up.
+        const isCritical = isBalanceUser && liveBal < 0;
+        const isLow = isBalanceUser && liveBal >= 0 && liveBal < 200;
+
         lines.push('');
-        lines.push(`💳 ${selectedMember} 目前儲值金餘額：$${bal.toLocaleString()}`);
+        lines.push(`💳 ${selectedMember} ${rangeLabel} 帳`);
+        if (periodDep > 0) lines.push(`   儲值 +$${periodDep.toLocaleString()}`);
+        if (periodDed > 0) lines.push(`   扣款 -$${periodDed.toLocaleString()}`);
+
+        // If activity after the period (e.g. ordering this week while
+        // sharing last week's detail) changed the balance, show 期末 as
+        // the clean reference and add a separate ⚠️ line for the live
+        // balance. When 期末 == 即時, fold the warning inline so we don't
+        // duplicate the number.
+        if (liveBal !== endBal) {
+          lines.push(`   剩 $${endBal.toLocaleString()}`);
+          if (isCritical) {
+            lines.push('');
+            lines.push(`⚠️ 目前已欠款 $${Math.abs(liveBal).toLocaleString()},該補儲值了`);
+          } else if (isLow) {
+            lines.push('');
+            lines.push(`⚠️ 目前餘額 $${liveBal.toLocaleString()} 偏低,該儲值了`);
+          }
+        } else {
+          const inlineWarn = isCritical ? ' ⚠️ 已欠款'
+                          : isLow ? ' ⚠️ 偏低'
+                          : '';
+          lines.push(`   剩 $${endBal.toLocaleString()}${inlineWarn}`);
+        }
       }
     }
     return lines.join('\n');
