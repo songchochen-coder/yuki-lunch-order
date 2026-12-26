@@ -3,8 +3,9 @@
 import { useState, useEffect, useCallback } from 'react';
 import BottomNav from '@/components/BottomNav';
 import SwipeToDelete from '@/components/SwipeToDelete';
-import { LunchOrder, Member, BalanceTransaction, getWeekStart, getWeekDates, formatDate, getWeekday, formatDiscount, getPaymentMethod, todayStr, toLocalDateStr } from '@/lib/types';
-import { getOrders, deleteOrder as dbDeleteOrder, markOrderPaid as dbMarkOrderPaid, markOrderUnpaid as dbMarkOrderUnpaid, editOrder as dbEditOrder, getMembers, getTransactions } from '@/lib/client-db';
+import DeleteOrderModal from '@/components/DeleteOrderModal';
+import { LunchOrder, Member, BalanceTransaction, getWeekStart, getWeekDates, formatDate, getWeekday, formatDiscount, getPaymentMethod, todayStr, toLocalDateStr, formatBalance } from '@/lib/types';
+import { getOrders, deleteOrder as dbDeleteOrder, markOrderPaid as dbMarkOrderPaid, markOrderUnpaid as dbMarkOrderUnpaid, editOrder as dbEditOrder, getMembers, getTransactions, computeEndOfPeriodBalance, computeStandalonePeriodDeposits } from '@/lib/client-db';
 import { useDataRefresh } from '@/lib/use-data-refresh';
 
 export default function HistoryPage() {
@@ -14,6 +15,7 @@ export default function HistoryPage() {
   const [loading, setLoading] = useState(true);
   const [toast, setToast] = useState('');
   const [editingOrder, setEditingOrder] = useState<LunchOrder | null>(null);
+  const [deletingOrder, setDeletingOrder] = useState<LunchOrder | null>(null);
 
   // Filters
   const [selectedMember, setSelectedMember] = useState<string>('all');
@@ -192,46 +194,42 @@ export default function HistoryPage() {
       : `${formatDate(dateFrom)} ~ ${formatDate(dateTo)}`;
 
     // Helpers for the per-member period summary at the bottom. We compute the
-    // balance AS OF the end of the period (not the current live balance) so
-    // sharing "6/8~6/12 明細" on 6/15 doesn't surface a number that already
-    // reflects 6/15's orders or refunds. End-of-period balance also chains
-    // cleanly across weeks: last week's 期末 = this week's 期初.
+    // balance AS OF the end of the period by walking BACKWARDS from each
+    // member's live balance (undoing only transactions strictly after dateTo).
+    // That way:
+    //   1. Viewing the current period always matches Settings' live balance.
+    //   2. Purging old orders/transactions or clearing transaction history
+    //      never skews the reported balance.
+    //   3. Sharing a past week (e.g. "6/8~6/12 明細" on 6/15) still excludes
+    //      6/15's later orders/deposits so each week chains cleanly.
+    const currentMembers = getMembers();
     const allTxsFull = getTransactions();
-    const startIso = new Date(dateFrom + 'T00:00:00.000').toISOString();
-    const endIso = new Date(dateTo + 'T23:59:59.999').toISOString();
 
-    // Members who've ever interacted with stored-value — same gate as the
-    // home-page banner. Stops cash-only diners from getting flagged ⚠️ on
-    // their $0 balance when they don't even use the feature.
+    // Members who use stored-value — includes anyone with deposit/deduct
+    // history, a non-zero live balance (survives clearing old transactions),
+    // or a balance-paid order in this range. Stops cash-only diners from
+    // showing a misleading $0 stored balance.
     const activeBalanceUsers = new Set<string>();
     for (const t of allTxsFull) {
       if (t.type === 'deposit' || t.type === 'deduct') activeBalanceUsers.add(t.user);
     }
+    for (const m of currentMembers) {
+      if (m.balance !== 0) activeBalanceUsers.add(m.name);
+    }
+    for (const o of orders) {
+      if (getPaymentMethod(o) === 'balance') activeBalanceUsers.add(o.user);
+    }
 
     function endOfPeriodBalance(user: string): number {
-      let bal = 0;
-      for (const t of allTxsFull) {
-        if (t.user !== user) continue;
-        if (t.createdAt > endIso) continue;
-        if (t.type === 'deposit') bal += t.amount;
-        else if (t.type === 'deduct') bal -= t.amount;
-      }
-      return bal;
+      const member = currentMembers.find(m => m.name === user);
+      return computeEndOfPeriodBalance(member?.balance ?? 0, user, dateTo, allTxsFull);
     }
 
     function standalonePeriodDeposits(user: string): number {
       // Only manual top-ups in the period (matches what the user sees in the
       // 儲值金加減 section above). Order-linked refunds are excluded so we
       // don't double-count them — they're already reflected in 期末餘額.
-      let dep = 0;
-      for (const t of allTxsFull) {
-        if (t.user !== user) continue;
-        if (t.orderId) continue;
-        if (t.type !== 'deposit') continue;
-        if (t.createdAt < startIso || t.createdAt > endIso) continue;
-        dep += t.amount;
-      }
-      return dep;
+      return computeStandalonePeriodDeposits(user, dateFrom, dateTo, allTxsFull);
     }
 
     const lines: string[] = [];
@@ -268,7 +266,7 @@ export default function HistoryPage() {
       lines.push('');
       lines.push('按成員：');
       for (const [user, total] of Object.entries(userTotals).sort((a, b) => b[1] - a[1])) {
-        const member = members.find(m => m.name === user);
+        const member = currentMembers.find(m => m.name === user);
         if (!member) {
           lines.push(`  ${user}: $${total.toLocaleString()}`);
           continue;
@@ -285,7 +283,7 @@ export default function HistoryPage() {
           continue;
         }
         const endBal = endOfPeriodBalance(user);
-        lines.push(`  ${user}: 扣 $${total.toLocaleString()},剩 $${endBal.toLocaleString()}`);
+        lines.push(`  ${user}: 扣 $${total.toLocaleString()},剩 ${formatBalance(endBal)}`);
       }
     }
 
@@ -306,7 +304,7 @@ export default function HistoryPage() {
     }
 
     if (selectedMember !== 'all') {
-      const member = members.find(m => m.name === selectedMember);
+      const member = currentMembers.find(m => m.name === selectedMember);
       if (member) {
         // Format C: 3-line "本期帳" block. The bottom 剩 = end-of-period
         // balance, so the diner's "上週剩 $X" carries forward to this week's
@@ -325,7 +323,7 @@ export default function HistoryPage() {
         lines.push(`💳 ${selectedMember} ${rangeLabel} 帳`);
         if (periodDep > 0) lines.push(`   儲值 +$${periodDep.toLocaleString()}`);
         if (periodDed > 0) lines.push(`   扣款 -$${periodDed.toLocaleString()}`);
-        lines.push(`   剩 $${endBal.toLocaleString()}`);
+        lines.push(`   剩 ${formatBalance(endBal)}`);
       }
     }
     return lines.join('\n');
@@ -359,11 +357,17 @@ export default function HistoryPage() {
 
   function handleDelete(id: string) {
     const order = orders.find(o => o.id === id);
-    const success = dbDeleteOrder(id);
+    if (order) setDeletingOrder(order);
+  }
+
+  function confirmDeleteOrder({ refund }: { refund: boolean }) {
+    if (!deletingOrder) return;
+    const wasBalance = getPaymentMethod(deletingOrder) === 'balance';
+    const success = dbDeleteOrder(deletingOrder.id, { refund });
+    setDeletingOrder(null);
     if (success) {
-      setOrders(prev => prev.filter(o => o.id !== id));
-      const wasBalance = order && getPaymentMethod(order) === 'balance';
-      showToast(wasBalance ? '已刪除並退款' : '已刪除');
+      refresh();
+      showToast(wasBalance ? (refund ? '已刪除並退回儲值金' : '已刪除紀錄（不退款）') : '已刪除');
     } else {
       showToast('刪除失敗');
     }
@@ -654,7 +658,7 @@ export default function HistoryPage() {
                       ? { label: '💵 現金', bg: 'var(--color-success)' }
                       : null; // 'balance' → no badge (default, keep cards clean)
                     return (
-                      <SwipeToDelete key={order.id} onDelete={() => handleDelete(order.id)}>
+                      <SwipeToDelete key={order.id} onDelete={() => handleDelete(order.id)} confirmMessage={null}>
                         <div className="card flex items-center gap-3" style={{ padding: '10px var(--spacing-md)' }}>
                           {/* eslint-disable-next-line @next/next/no-img-element */}
                           <img src="/snoopy/food.png" alt="" style={{ width: 28, height: 28, objectFit: 'contain' }} />
@@ -736,6 +740,13 @@ export default function HistoryPage() {
           members={members}
           onSave={handleSaveEdit}
           onCancel={() => setEditingOrder(null)}
+        />
+      )}
+      {deletingOrder && (
+        <DeleteOrderModal
+          order={deletingOrder}
+          onConfirm={confirmDeleteOrder}
+          onCancel={() => setDeletingOrder(null)}
         />
       )}
       <BottomNav />

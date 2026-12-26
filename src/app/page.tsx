@@ -29,12 +29,16 @@ export default function Home() {
   }, []);
 
   useEffect(() => {
+    const loadedMembers = getMembers();
     setOrders(getOrdersByWeek(weekStart));
-    setMembers(getMembers());
+    setMembers(loadedMembers);
     setUnpaidTotals(getUnpaidTotalsByUser());
     const active = new Set<string>();
     for (const t of getTransactions()) {
       if (t.type === 'deposit' || t.type === 'deduct') active.add(t.user);
+    }
+    for (const m of loadedMembers) {
+      if (m.balance !== 0) active.add(m.name);
     }
     setActiveBalanceUsers(active);
     setLoading(false);
@@ -43,12 +47,16 @@ export default function Home() {
   // Re-pull on cross-page mutations (e.g. order deleted on /history) or when
   // the user returns to the PWA after backgrounding it.
   useDataRefresh(() => {
+    const loadedMembers = getMembers();
     setOrders(getOrdersByWeek(weekStart));
-    setMembers(getMembers());
+    setMembers(loadedMembers);
     setUnpaidTotals(getUnpaidTotalsByUser());
     const active = new Set<string>();
     for (const t of getTransactions()) {
       if (t.type === 'deposit' || t.type === 'deduct') active.add(t.user);
+    }
+    for (const m of loadedMembers) {
+      if (m.balance !== 0) active.add(m.name);
     }
     setActiveBalanceUsers(active);
   });

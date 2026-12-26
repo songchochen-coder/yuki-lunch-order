@@ -5,9 +5,11 @@ import { useRef, useState } from 'react';
 interface Props {
   children: React.ReactNode;
   onDelete: () => void;
+  /** Pass `null` when the parent handles its own confirmation UI (e.g. a modal). */
+  confirmMessage?: string | null;
 }
 
-export default function SwipeToDelete({ children, onDelete }: Props) {
+export default function SwipeToDelete({ children, onDelete, confirmMessage = '確定刪除？' }: Props) {
   const ref = useRef<HTMLDivElement>(null);
   const [offsetX, setOffsetX] = useState(0);
   const [swiping, setSwiping] = useState(false);
@@ -76,7 +78,12 @@ export default function SwipeToDelete({ children, onDelete }: Props) {
           borderRadius: '0 var(--radius-md) var(--radius-md) 0',
         }}
         onClick={() => {
-          if (confirm('確定刪除？（會自動退款）')) {
+          if (confirmMessage === null) {
+            setOffsetX(0);
+            onDelete();
+            return;
+          }
+          if (confirm(confirmMessage)) {
             onDelete();
           } else {
             setOffsetX(0);

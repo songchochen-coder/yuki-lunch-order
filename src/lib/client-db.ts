@@ -79,15 +79,17 @@ export function updateOrder(id: string, data: Partial<LunchOrder>): LunchOrder |
   return orders[idx];
 }
 
-export function deleteOrder(id: string): boolean {
+export function deleteOrder(id: string, options?: { refund?: boolean }): boolean {
   const orders = getOrders();
   const idx = orders.findIndex(o => o.id === id);
   if (idx === -1) return false;
   const order = orders[idx];
   const method = getPaymentMethod(order);
+  const shouldRefund = options?.refund ?? true;
   // Only balance-paid orders touched the stored balance, so only those refund.
-  // Cash / unpaid orders have no balance impact to reverse.
-  if (method === 'balance') {
+  // Cash / unpaid orders have no balance impact to reverse. Passing
+  // `{ refund: false }` removes an old historical record without refunding.
+  if (method === 'balance' && shouldRefund) {
     refundBalance(order.user, order.totalAmount, order.id, `退款 - ${order.restaurant}`);
   }
   orders.splice(idx, 1);
@@ -718,6 +720,62 @@ export function getTransactions(user?: string): BalanceTransaction[] {
   const txs = readStore<BalanceTransaction[]>('lunch-transactions', []);
   if (user) return txs.filter(t => t.user === user);
   return txs;
+}
+
+// Normalize a transaction's effective local YYYY-MM-DD date.
+export function getTransactionDate(tx: Pick<BalanceTransaction, 'date' | 'createdAt'>): string {
+  if (tx.date) return tx.date;
+  if (tx.createdAt) return toLocalDateStr(new Date(tx.createdAt));
+  return '';
+}
+
+// Compute a member's balance as of `dateTo` (inclusive) by walking BACKWARDS
+// from their authoritative live `currentBalance`, undoing only transactions
+// dated strictly after `dateTo`.
+//
+// Walking backwards instead of summing forward from 0 guarantees that purging
+// old expired orders/transactions or clearing transaction history NEVER skews
+// the reported balance, and viewing the current period always equals the live
+// balance shown on Settings / Home.
+export function computeEndOfPeriodBalance(
+  currentBalance: number,
+  user: string,
+  dateTo: string,
+  transactions: BalanceTransaction[],
+): number {
+  let bal = currentBalance;
+  for (const t of transactions) {
+    if (t.user !== user) continue;
+    if (getTransactionDate(t) <= dateTo) continue;
+    if (t.type === 'deposit') bal -= t.amount;
+    else if (t.type === 'deduct') bal += t.amount;
+  }
+  return bal;
+}
+
+// Sum standalone manual deposits (not order-linked refunds) within [dateFrom, dateTo].
+export function computeStandalonePeriodDeposits(
+  user: string,
+  dateFrom: string,
+  dateTo: string,
+  transactions: BalanceTransaction[],
+): number {
+  let dep = 0;
+  for (const t of transactions) {
+    if (t.user !== user) continue;
+    if (t.orderId) continue;
+    if (t.type !== 'deposit') continue;
+    const txDate = getTransactionDate(t);
+    if (txDate < dateFrom || txDate > dateTo) continue;
+    dep += t.amount;
+  }
+  return dep;
+}
+
+export function clearStoreKey(key: 'lunch-orders' | 'lunch-menus' | 'lunch-transactions' | 'lunch-members'): void {
+  if (typeof window === 'undefined') return;
+  localStorage.removeItem(key);
+  window.dispatchEvent(new CustomEvent('lunch-data-changed', { detail: { key } }));
 }
 
 // ─── Menus ───

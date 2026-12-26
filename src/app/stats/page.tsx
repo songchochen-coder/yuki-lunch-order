@@ -3,6 +3,7 @@
 import { useState, useEffect, useCallback } from 'react';
 import BottomNav from '@/components/BottomNav';
 import SwipeToDelete from '@/components/SwipeToDelete';
+import DeleteOrderModal from '@/components/DeleteOrderModal';
 import { LunchOrder, MenuTemplate, getWeekStart, getWeekDates, formatDate, getWeekday, formatDiscount, getPaymentMethod, todayStr } from '@/lib/types';
 import { getOrders, deleteOrder, getMenus, applyGroupDiscount, markOrderPaid as dbMarkOrderPaid, markOrderUnpaid as dbMarkOrderUnpaid, setOrderAmount as dbSetOrderAmount } from '@/lib/client-db';
 import { useDataRefresh } from '@/lib/use-data-refresh';
@@ -14,6 +15,7 @@ export default function StatsPage() {
   const [menuList, setMenuList] = useState<MenuTemplate[]>([]);
   const [loading, setLoading] = useState(true);
   const [toast, setToast] = useState('');
+  const [deletingOrder, setDeletingOrder] = useState<LunchOrder | null>(null);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -22,11 +24,17 @@ export default function StatsPage() {
 
   function handleDeleteOrder(id: string) {
     const existing = allOrders.find(o => o.id === id);
-    const wasBalance = existing && getPaymentMethod(existing) === 'balance';
-    const success = deleteOrder(id);
+    if (existing) setDeletingOrder(existing);
+  }
+
+  function confirmDeleteOrder({ refund }: { refund: boolean }) {
+    if (!deletingOrder) return;
+    const wasBalance = getPaymentMethod(deletingOrder) === 'balance';
+    const success = deleteOrder(deletingOrder.id, { refund });
+    setDeletingOrder(null);
     if (success) {
-      setAllOrders(prev => prev.filter(o => o.id !== id));
-      showToast(wasBalance ? '已刪除並退款' : '已刪除');
+      setAllOrders(getOrders());
+      showToast(wasBalance ? (refund ? '已刪除並退回儲值金' : '已刪除紀錄（不退款）') : '已刪除');
     } else {
       showToast('刪除失敗');
     }
@@ -461,7 +469,7 @@ export default function StatsPage() {
                           const isManual = !!ui.originalAmount && !ui.discountType;
                           return (
                             <div key={ui.id || i}>
-                              <SwipeToDelete onDelete={() => handleDeleteOrder(ui.id)}>
+                              <SwipeToDelete onDelete={() => handleDeleteOrder(ui.id)} confirmMessage={null}>
                                 <div className="flex items-center justify-between text-xs" style={{ padding: '6px 10px', background: isUnpaid ? 'var(--color-tint-warning)' : 'white', borderRadius: 6 }}>
                                   <div className="flex-1">
                                     <span className="font-semibold">{ui.user}</span>
@@ -677,6 +685,13 @@ export default function StatsPage() {
       )}
 
       {toast && <div className="toast">{toast}</div>}
+      {deletingOrder && (
+        <DeleteOrderModal
+          order={deletingOrder}
+          onConfirm={confirmDeleteOrder}
+          onCancel={() => setDeletingOrder(null)}
+        />
+      )}
       <BottomNav />
     </div>
   );

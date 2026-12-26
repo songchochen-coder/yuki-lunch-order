@@ -4,8 +4,9 @@ import { useState, useEffect, useCallback } from 'react';
 import BottomNav from '@/components/BottomNav';
 import { Member, BalanceTransaction, todayStr, formatBalance } from '@/lib/types';
 import { getSettings, saveSettings } from '@/lib/settings';
-import { getMembers as dbGetMembers, saveMember as dbSaveMember, deleteMember as dbDeleteMember, deposit as dbDeposit, adjustBalance as dbAdjustBalance, getTransactions as dbGetTransactions, getUnpaidOrders, settleUnpaidWithBalance, getOrders, getRetentionCutoff, getExpiredSummary, deleteExpiredData, exportAllData, validateBackup, importBackup, type BackupSnapshot } from '@/lib/client-db';
+import { getMembers as dbGetMembers, saveMember as dbSaveMember, deleteMember as dbDeleteMember, deposit as dbDeposit, adjustBalance as dbAdjustBalance, getTransactions as dbGetTransactions, getUnpaidOrders, settleUnpaidWithBalance, getOrders, getRetentionCutoff, getExpiredSummary, deleteExpiredData, exportAllData, validateBackup, importBackup, clearStoreKey, type BackupSnapshot } from '@/lib/client-db';
 import { AppSkin, getSkin, saveSkin, applySkin, COLOR_PRESETS, WALLPAPER_PRESETS } from '@/lib/skin';
+import { useDataRefresh } from '@/lib/use-data-refresh';
 
 export default function SettingsPage() {
   const [members, setMembers] = useState<Member[]>([]);
@@ -60,6 +61,14 @@ export default function SettingsPage() {
     refreshMaintSummary(months);
     setLoading(false);
   }, [refreshMaintSummary]);
+
+  useDataRefresh(() => {
+    setMembers(dbGetMembers());
+    refreshMaintSummary(retentionMonths);
+    if (showTxUser) {
+      setTransactions(dbGetTransactions(showTxUser));
+    }
+  });
 
   function handleRetentionChange(months: number) {
     setRetentionMonths(months);
@@ -775,7 +784,8 @@ export default function SettingsPage() {
             style={{ background: 'var(--color-tint-primary)', color: 'var(--color-warning)', border: '1px solid var(--color-warning)', fontSize: 13 }}
             onClick={() => {
               if (!confirm('確定要清空所有點餐紀錄嗎？\n（成員和儲值金不受影響）')) return;
-              localStorage.removeItem('lunch-orders');
+              clearStoreKey('lunch-orders');
+              refreshMaintSummary(retentionMonths);
               showToast('已清空所有點餐紀錄');
             }}
           >
@@ -786,7 +796,7 @@ export default function SettingsPage() {
             style={{ background: 'var(--color-tint-primary)', color: 'var(--color-warning)', border: '1px solid var(--color-warning)', fontSize: 13 }}
             onClick={() => {
               if (!confirm('確定要清空菜單庫嗎？')) return;
-              localStorage.removeItem('lunch-menus');
+              clearStoreKey('lunch-menus');
               showToast('已清空菜單庫');
             }}
           >
@@ -797,7 +807,9 @@ export default function SettingsPage() {
             style={{ background: 'var(--color-tint-primary)', color: 'var(--color-warning)', border: '1px solid var(--color-warning)', fontSize: 13 }}
             onClick={() => {
               if (!confirm('確定要清空儲值交易紀錄嗎？\n（餘額不受影響）')) return;
-              localStorage.removeItem('lunch-transactions');
+              clearStoreKey('lunch-transactions');
+              if (showTxUser) setTransactions([]);
+              refreshMaintSummary(retentionMonths);
               showToast('已清空交易紀錄');
             }}
           >
@@ -809,11 +821,14 @@ export default function SettingsPage() {
             onClick={() => {
               if (!confirm('⚠️ 確定要清空所有資料嗎？\n\n包含：\n- 所有點餐紀錄\n- 菜單庫\n- 成員與儲值金\n- 交易紀錄\n\n此操作無法復原！')) return;
               if (!confirm('再次確認：真的要全部清除嗎？')) return;
-              localStorage.removeItem('lunch-orders');
-              localStorage.removeItem('lunch-members');
-              localStorage.removeItem('lunch-menus');
-              localStorage.removeItem('lunch-transactions');
+              clearStoreKey('lunch-orders');
+              clearStoreKey('lunch-members');
+              clearStoreKey('lunch-menus');
+              clearStoreKey('lunch-transactions');
               setMembers([]);
+              setTransactions([]);
+              setShowTxUser('');
+              refreshMaintSummary(retentionMonths);
               showToast('已清空所有資料');
             }}
           >
