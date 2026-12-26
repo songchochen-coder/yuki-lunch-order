@@ -4,13 +4,22 @@ import { useState, useEffect, useCallback } from 'react';
 import Link from 'next/link';
 import BottomNav from '@/components/BottomNav';
 import { LunchOrder, Member, getWeekStart, getWeekDates, formatDate, getWeekday, todayStr, formatBalance } from '@/lib/types';
-import { getOrdersByWeek, getMembers, getUnpaidTotalsByUser, collectAllForUser, getTransactions } from '@/lib/client-db';
+import { getOrdersByWeek, getMembers, getUnpaidOrders, getUnpaidTotalsByUser, collectAllForUser, markOrderPaid, getTransactions } from '@/lib/client-db';
 import { useDataRefresh } from '@/lib/use-data-refresh';
+
+function getSortedUnpaidOrders(): LunchOrder[] {
+  return getUnpaidOrders().sort((a, b) => {
+    if (a.date !== b.date) return a.date.localeCompare(b.date);
+    return (a.createdAt || '').localeCompare(b.createdAt || '');
+  });
+}
 
 export default function Home() {
   const [orders, setOrders] = useState<LunchOrder[]>([]);
   const [members, setMembers] = useState<Member[]>([]);
+  const [unpaidOrders, setUnpaidOrders] = useState<LunchOrder[]>([]);
   const [unpaidTotals, setUnpaidTotals] = useState<Record<string, number>>({});
+  const [showAllUnpaid, setShowAllUnpaid] = useState(false);
   // Names of members who have ever interacted with the stored-value system
   // (deposit or deduct transaction). Used to suppress the low-balance banner
   // for members who pay cash only — their $0 isn't "running low", it just
@@ -32,6 +41,7 @@ export default function Home() {
     const loadedMembers = getMembers();
     setOrders(getOrdersByWeek(weekStart));
     setMembers(loadedMembers);
+    setUnpaidOrders(getSortedUnpaidOrders());
     setUnpaidTotals(getUnpaidTotalsByUser());
     const active = new Set<string>();
     for (const t of getTransactions()) {
@@ -50,6 +60,7 @@ export default function Home() {
     const loadedMembers = getMembers();
     setOrders(getOrdersByWeek(weekStart));
     setMembers(loadedMembers);
+    setUnpaidOrders(getSortedUnpaidOrders());
     setUnpaidTotals(getUnpaidTotalsByUser());
     const active = new Set<string>();
     for (const t of getTransactions()) {
@@ -61,12 +72,26 @@ export default function Home() {
     setActiveBalanceUsers(active);
   });
 
+  function handleCollectOrder(order: LunchOrder) {
+    if (!confirm(`確認向 ${order.user} 收取現金 $${order.totalAmount.toLocaleString()}？\n（${formatDate(order.date)} ${order.restaurant}）`)) return;
+    const updated = markOrderPaid(order.id);
+    if (updated) {
+      setUnpaidOrders(getSortedUnpaidOrders());
+      setUnpaidTotals(getUnpaidTotalsByUser());
+      setOrders(getOrdersByWeek(weekStart));
+      showToast(`已收款 $${order.totalAmount.toLocaleString()}`);
+    } else {
+      showToast('收款失敗');
+    }
+  }
+
   function handleCollectUser(user: string) {
     const total = unpaidTotals[user] || 0;
     if (total <= 0) return;
     if (!confirm(`確認向 ${user} 收取現金 $${total.toLocaleString()}？\n（會把所有未付款訂單一次銷帳）`)) return;
     const { count, total: collected } = collectAllForUser(user);
     if (count > 0) {
+      setUnpaidOrders(getSortedUnpaidOrders());
       setUnpaidTotals(getUnpaidTotalsByUser());
       setOrders(getOrdersByWeek(weekStart));
       showToast(`已收款 $${collected.toLocaleString()}（${count} 筆）`);
@@ -112,6 +137,110 @@ export default function Home() {
         </span>
       </div>
       <div className="title-divider" />
+
+      {/* Unpaid cash orders alert banner — surfaces every uncollected order across
+          all dates (oldest first) right at the top of Home so the bookkeeper never
+          has to click back day-by-day on /stats to hunt for past unpaid meals. */}
+      {unpaidOrders.length > 0 && (() => {
+        const totalUnpaidAmount = unpaidOrders.reduce((s, o) => s + o.totalAmount, 0);
+        const pastUnpaidCount = unpaidOrders.filter(o => o.date < today).length;
+        const COLLAPSED_LIMIT = 5;
+        const visibleUnpaid = showAllUnpaid ? unpaidOrders : unpaidOrders.slice(0, COLLAPSED_LIMIT);
+        const hasMore = unpaidOrders.length > COLLAPSED_LIMIT;
+        return (
+          <div
+            className="card mb-4 alert-banner"
+            style={{
+              background: 'var(--color-tint-warning)',
+              border: '1.5px solid var(--color-warning)',
+            }}
+          >
+            <div className="flex items-start justify-between gap-2 mb-2">
+              <div>
+                <p className="text-sm font-bold" style={{ color: 'var(--color-warning)' }}>
+                  ⏳ 待收現金提醒（{unpaidOrders.length} 筆）
+                </p>
+                {pastUnpaidCount > 0 && (
+                  <p className="text-xs mt-0.5" style={{ color: 'var(--color-text-secondary)' }}>
+                    含 {pastUnpaidCount} 筆過去日期尚未收款（由舊到新排列）
+                  </p>
+                )}
+              </div>
+              <span className="text-sm font-bold whitespace-nowrap" style={{ color: 'var(--color-warning)' }}>
+                共 ${totalUnpaidAmount.toLocaleString()}
+              </span>
+            </div>
+
+            <div className="flex flex-col gap-1.5">
+              {visibleUnpaid.map(order => {
+                const isPast = order.date < today;
+                const isToday = order.date === today;
+                const datePrefix = order.date.slice(0, 4) !== today.slice(0, 4) ? `${order.date.slice(0, 4)}/` : '';
+                const dateText = `${datePrefix}${formatDate(order.date)} ${getWeekday(order.date)}`;
+                return (
+                  <div
+                    key={order.id}
+                    className="flex items-center justify-between gap-2"
+                    style={{
+                      padding: '8px 10px',
+                      borderRadius: 8,
+                      background: 'var(--color-bg-card)',
+                      border: '1px solid var(--color-border-subtle)',
+                    }}
+                  >
+                    <div className="flex-1 min-w-0">
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <span
+                          className="text-xs font-bold whitespace-nowrap"
+                          style={{ color: isPast ? 'var(--color-danger)' : 'var(--color-warning)' }}
+                        >
+                          {dateText}{isToday ? ' (今天)' : ''}
+                        </span>
+                        <span className="text-xs font-semibold">{order.user}</span>
+                      </div>
+                      <p className="text-xs truncate mt-0.5" style={{ color: 'var(--color-text-muted)' }}>
+                        {order.restaurant}{order.itemsText ? ` · ${order.itemsText}` : ''}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <span className="text-xs font-bold whitespace-nowrap">
+                        ${order.totalAmount.toLocaleString()}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => handleCollectOrder(order)}
+                        className="btn"
+                        style={{
+                          fontSize: 11,
+                          padding: '4px 10px',
+                          background: 'var(--color-warning)',
+                          color: 'white',
+                          border: 'none',
+                        }}
+                      >
+                        收款
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            {hasMore && (
+              <button
+                type="button"
+                onClick={() => setShowAllUnpaid(prev => !prev)}
+                className="btn btn-ghost btn-block mt-2"
+                style={{ fontSize: 12, padding: '4px 8px', color: 'var(--color-warning)' }}
+              >
+                {showAllUnpaid
+                  ? '收合 ▲'
+                  : `展開其餘 ${unpaidOrders.length - COLLAPSED_LIMIT} 筆（共 ${unpaidOrders.length} 筆） ▼`}
+              </button>
+            )}
+          </div>
+        );
+      })()}
 
       {/* Balance alert banner — surfaces members who owe money (negative) or are
           running low (0–199). Renders nothing when everyone is fine, so it
